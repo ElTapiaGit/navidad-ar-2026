@@ -34,8 +34,8 @@ function randomItem<T>(items: readonly T[]): T {
 export class StableFaceAccessoryAssigner {
   private tracked: TrackedFaceAssignment[] = []
   private nextId = 1
-  private readonly matchThreshold = 0.22
-  private readonly graceTtlMs = 650
+  private readonly matchThreshold = 0.28
+  private readonly graceTtlMs = 3000
 
   public update(
     detections: DetectedFaceCentroid[],
@@ -104,6 +104,17 @@ export class StableFaceAccessoryAssigner {
     return resultByDetectionIndex
   }
 
+  /**
+   * Shifts all tracked face timestamps forward by a pause duration so tracks
+   * never expire while capturing a photo or viewing the preview modal.
+   */
+  public shiftTimestamps(deltaMs: number): void {
+    if (deltaMs <= 0) return
+    for (const track of this.tracked) {
+      track.lastSeen += deltaMs
+    }
+  }
+
   private reconcileActiveAssignments(
     activeTracks: TrackedFaceAssignment[],
     newTracks: TrackedFaceAssignment[]
@@ -132,15 +143,27 @@ export class StableFaceAccessoryAssigner {
       // Rare edge case if two tracked grinches re-entered simultaneously: keep one
       grinchTrack = randomItem(existingGrinches)
     } else {
-      // Nobody is Grinch yet -> prefer assigning Grinch to a newly entered face to keep existing faces stable,
-      // otherwise pick one randomly among all active faces
-      grinchTrack = newTracks.length > 0 ? randomItem(newTracks) : randomItem(activeTracks)
+      // Check if an existing Grinch is temporarily hidden within the 3s grace period
+      const activeIdSet = new Set(activeTracks.map((t) => t.id))
+      const hiddenLivingGrinch = this.tracked.find(
+        (t) => !activeIdSet.has(t.id) && t.accessory === 'grinch'
+      )
+
+      if (!hiddenLivingGrinch) {
+        // Nobody alive is Grinch -> prefer assigning Grinch to a newly entered face to keep existing faces stable,
+        // otherwise pick one randomly among all active faces
+        grinchTrack = newTracks.length > 0 ? randomItem(newTracks) : randomItem(activeTracks)
+      }
     }
 
-    grinchTrack.accessory = 'grinch'
+    if (grinchTrack) {
+      grinchTrack.accessory = 'grinch'
+    }
 
     // Ensure all other active faces have non-grinch accessories, preferring unused ones
-    const others = activeTracks.filter((t) => t.id !== grinchTrack.id)
+    const others = grinchTrack
+      ? activeTracks.filter((t) => t.id !== grinchTrack.id)
+      : activeTracks
     const usedNonGrinch = new Set<AccessoryType>()
 
     // Keep stable non-grinch assignments on existing faces first

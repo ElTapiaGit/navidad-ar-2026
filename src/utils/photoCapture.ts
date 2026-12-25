@@ -57,15 +57,21 @@ export async function captureChristmasPhoto(
 ): Promise<CapturedPhoto> {
   const { video, overlayCanvas, mirrorVideo } = options
 
-  const viewportW = Math.max(window.innerWidth, 360)
-  const viewportH = Math.max(window.innerHeight, 640)
-  const aspect = viewportW / viewportH
+  // Derive output aspect directly from the synchronized overlayCanvas so video and
+  // overlay align 1:1 without artificial vertical clamping in landscape mode.
+  let aspect: number
+  if (overlayCanvas && overlayCanvas.width > 0 && overlayCanvas.height > 0) {
+    aspect = overlayCanvas.width / overlayCanvas.height
+  } else {
+    aspect = Math.max(window.innerWidth, 1) / Math.max(window.innerHeight, 1)
+  }
 
-  const targetLongEdge = 1600
+  const isLandscape = aspect >= 1
+  const targetLongEdge = 1280
   let outWidth: number
   let outHeight: number
 
-  if (aspect < 1) {
+  if (!isLandscape) {
     outHeight = targetLongEdge
     outWidth = Math.round(targetLongEdge * aspect)
   } else {
@@ -104,7 +110,9 @@ export async function captureChristmasPhoto(
   }
 
   // 3. Draw elegant bottom strip with "Feliz Navidad 2026"
-  const bannerHeight = Math.round(Math.max(outHeight * 0.088, 108))
+  const bannerHeight = Math.round(
+    Math.max(outHeight * 0.088, isLandscape ? 58 : 96)
+  )
   const bannerY = outHeight - bannerHeight
 
   const fadeHeight = Math.round(bannerHeight * 0.45)
@@ -135,15 +143,22 @@ export async function captureChristmasPhoto(
         if (result) resolve(result)
         else reject(new Error('No se pudo generar la imagen capturada.'))
       },
-      'image/png',
-      0.95
+      'image/jpeg',
+      0.9
     )
   })
 
-  const dataUrl = canvas.toDataURL('image/png', 0.95)
-  const fileName = 'feliz-navidad-2026.png'
+  const dataUrl = URL.createObjectURL(blob)
+  const fileName = 'feliz-navidad-2026.jpg'
 
   return { dataUrl, blob, fileName }
+}
+
+export function revokeCapturedPhotoUrl(photo: CapturedPhoto | null | undefined): void {
+  if (!photo?.dataUrl) return
+  if (photo.dataUrl.startsWith('blob:')) {
+    URL.revokeObjectURL(photo.dataUrl)
+  }
 }
 
 export function downloadCapturedPhoto(photo: CapturedPhoto): void {
@@ -160,7 +175,8 @@ export function canUseWebShareFile(photo: CapturedPhoto): boolean {
     return false
   }
   try {
-    const file = new File([photo.blob], photo.fileName, { type: 'image/png' })
+    const mimeType = photo.blob.type || 'image/jpeg'
+  const file = new File([photo.blob], photo.fileName, { type: mimeType })
     if (typeof navigator.canShare === 'function') {
       return navigator.canShare({ files: [file] })
     }
@@ -177,7 +193,8 @@ export async function shareCapturedPhoto(
     return 'unsupported'
   }
 
-  const file = new File([photo.blob], photo.fileName, { type: 'image/png' })
+  const mimeType = photo.blob.type || 'image/jpeg'
+  const file = new File([photo.blob], photo.fileName, { type: mimeType })
 
   try {
     if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {

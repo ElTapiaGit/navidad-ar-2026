@@ -326,7 +326,10 @@ export function drawCornerTree(
   if (!isImageReady(treeImg)) return
 
   const aspect = treeImg.naturalWidth / treeImg.naturalHeight
-  const targetH = Math.min(viewH * 0.28, viewW * 0.46, 260)
+  const isLandscape = viewW > viewH
+  const targetH = isLandscape
+    ? Math.min(viewH * 0.30, viewW * 0.22, 220)
+    : Math.min(viewH * 0.28, viewW * 0.46, 260)
   const targetW = targetH * aspect
 
   const marginRight = Math.max(10, viewW * 0.025)
@@ -363,12 +366,21 @@ export class SnowOverlaySystem {
   constructor(private readonly count = 56) {}
 
   public resize(width: number, height: number): void {
+    const prevW = this.width
+    const prevH = this.height
     const firstInit = this.flakes.length === 0
     this.width = Math.max(width, 1)
     this.height = Math.max(height, 1)
 
     if (firstInit) {
       this.flakes = Array.from({ length: this.count }, () => this.createFlake(true))
+    } else if (prevW > 0 && prevH > 0 && (prevW !== this.width || prevH !== this.height)) {
+      const scaleX = this.width / prevW
+      const scaleY = this.height / prevH
+      for (let i = 0; i < this.flakes.length; i++) {
+        this.flakes[i].x *= scaleX
+        this.flakes[i].y *= scaleY
+      }
     }
   }
 

@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import type { AppScreen, CapturedPhoto } from './types/ar'
 import { stopAllCameraTracks } from './utils/camera'
+import { revokeCapturedPhotoUrl } from './utils/photoCapture'
 import WelcomeScreen from './components/WelcomeScreen.vue'
 import ChristmasCamera from './components/ChristmasCamera.vue'
 import PhotoPreviewModal from './components/PhotoPreviewModal.vue'
@@ -21,24 +22,32 @@ const recipientName = ref<string>(resolveRecipientName())
 const screen = ref<AppScreen>('welcome')
 const capturedPhoto = ref<CapturedPhoto | null>(null)
 
+function clearCapturedPhoto(): void {
+  if (capturedPhoto.value) {
+    revokeCapturedPhotoUrl(capturedPhoto.value)
+    capturedPhoto.value = null
+  }
+}
+
 function openCamera(): void {
   stopAllCameraTracks(document)
-  capturedPhoto.value = null
+  clearCapturedPhoto()
   screen.value = 'camera'
 }
 
 function returnHome(): void {
   stopAllCameraTracks(document)
-  capturedPhoto.value = null
+  clearCapturedPhoto()
   screen.value = 'welcome'
 }
 
 function handlePhotoCaptured(photo: CapturedPhoto): void {
+  clearCapturedPhoto()
   capturedPhoto.value = photo
 }
 
 function handleClosePreview(): void {
-  capturedPhoto.value = null
+  clearCapturedPhoto()
 }
 
 function handlePageHide(): void {
@@ -53,6 +62,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('pagehide', handlePageHide)
   window.removeEventListener('beforeunload', handlePageHide)
+  clearCapturedPhoto()
   stopAllCameraTracks(document)
 })
 </script>
@@ -67,6 +77,7 @@ onBeforeUnmount(() => {
 
     <ChristmasCamera
       v-else
+      :paused="Boolean(capturedPhoto)"
       @back="returnHome"
       @capture="handlePhotoCaptured"
     />

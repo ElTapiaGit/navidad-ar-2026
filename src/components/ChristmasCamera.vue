@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision'
 import {
   AlertCircle,
@@ -26,6 +26,15 @@ import {
 } from '../utils/canvasRenderer'
 import { captureChristmasPhoto } from '../utils/photoCapture'
 
+const props = withDefaults(
+  defineProps<{
+    paused?: boolean
+  }>(),
+  {
+    paused: false,
+  }
+)
+
 const emit = defineEmits<{
   (e: 'back'): void
   (e: 'capture', photo: CapturedPhoto): void
@@ -43,12 +52,40 @@ const loadingStatus = ref('Preparando cámara navideña...')
 const errorMessage = ref<string | null>(null)
 const detectedFacesCount = ref(0)
 const isCapturing = ref(false)
+const showFlash = ref(false)
 const isSwitchingCamera = ref(false)
 const reshufflePulse = ref(false)
 
 const isMirrored = computed(() => facingMode.value === 'user')
 
+const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 390)
+const viewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 844)
+const streamAspect = ref(16 / 9)
+const isLandscape = computed(() => viewportWidth.value > viewportHeight.value)
+
+const stageStyle = computed(() => {
+  if (!isLandscape.value) {
+    return { width: '100%', height: '100%' }
+  }
+  const rawAspect = streamAspect.value >= 1 ? streamAspect.value : 1 / Math.max(streamAspect.value, 0.01)
+  const targetAspect = Math.min(16 / 9, Math.max(4 / 3, rawAspect))
+  const vw = Math.max(viewportWidth.value, 1)
+  const vh = Math.max(viewportHeight.value, 1)
+
+  if (vw / vh >= targetAspect) {
+    return {
+      width: `${Math.round(vh * targetAspect)}px`,
+      height: '100%',
+    }
+  }
+  return {
+    width: '100%',
+    height: `${Math.round(vw / targetAspect)}px`,
+  }
+})
+
 const viewportRef = ref<HTMLElement | null>(null)
+const stageRef = ref<HTMLDivElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 
@@ -56,7 +93,9 @@ const canvasRef = ref<HTMLCanvasElement | null>(null)
 let faceLandmarker: FaceLandmarker | null = null
 let activeStream: MediaStream | null = null
 let assets: ChristmasAssets | null = null
+let resizeObserver: ResizeObserver | null = null
 let rafId: number | null = null
+let pausedAtMs: number | null = null
 let lastVideoTime = -1
 let lastFrameMs = 0
 let startFrameMs = 0
@@ -74,8 +113,31 @@ let latestFaces: Array<{
   pose: SmoothedFacePose
 }> = []
 
+function updateViewportMetrics(): void {
+  const vp = viewportRef.value
+  if (vp) {
+    const rect = vp.getBoundingClientRect()
+    if (rect.width > 0 && rect.height > 0) {
+      viewportWidth.value = Math.round(rect.width)
+      viewportHeight.value = Math.round(rect.height)
+    }
+  } else if (typeof window !== 'undefined') {
+    viewportWidth.value = window.innerWidth
+    viewportHeight.value = window.innerHeight
+  }
+  nextTick(() => syncCanvasSize())
+}
+
+function handleVideoResize(): void {
+  const videoEl = videoRef.value
+  if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+    streamAspect.value = videoEl.videoWidth / videoEl.videoHeight
+  }
+  nextTick(() => syncCanvasSize())
+}
+
 function syncCanvasSize(): void {
-  const container = viewportRef.value
+  const container = stageRef.value ?? viewportRef.value
   const canvas = canvasRef.value
   if (!container || !canvas) return
 
@@ -83,6 +145,10 @@ function syncCanvasSize(): void {
   const w = Math.max(Math.round(rect.width), 1)
   const h = Math.max(Math.round(rect.height), 1)
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
+
+  if (viewWidth !== w || viewHeight !== h) {
+    poseByTrackId.clear()
+  }
 
   viewWidth = w
   viewHeight = h
@@ -166,15 +232,43 @@ async function startCamera(targetFacing: CameraFacingMode): Promise<void> {
   videoEl.srcObject = stream
   await videoEl.play()
   lastVideoTime = -1
-  syncCanvasSize()
+  handleVideoResize()
+}
+
+function pauseLoop(): void {
+  if (pausedAtMs === null) {
+    pausedAtMs = performance.now()
+  }
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
+}
+
+function resumeLoop(): void {
+  if (isUnmounted || isLoading.value || props.paused || isCapturing.value) return
+  if (pausedAtMs !== null) {
+    assigner.shiftTimestamps(performance.now() - pausedAtMs)
+    pausedAtMs = null
+  }
+  if (rafId === null) {
+    lastFrameMs = 0
+    rafId = requestAnimationFrame(renderFrame)
+  }
 }
 
 function renderFrame(nowMs: number): void {
-  if (isUnmounted) return
+  if (isUnmounted || props.paused || isCapturing.value) {
+    rafId = null
+    return
+  }
   rafId = requestAnimationFrame(renderFrame)
 
   if (startFrameMs === 0) {
     startFrameMs = nowMs
+    lastFrameMs = nowMs
+  }
+  if (lastFrameMs === 0) {
     lastFrameMs = nowMs
   }
   const dtSeconds = (nowMs - lastFrameMs) / 1000
@@ -272,7 +366,9 @@ function renderFrame(nowMs: number): void {
 
   // 3. Optional corner Christmas tree seated discreetly above bottom controls/banner
   if (showTree.value) {
-    const bottomOffset = Math.max(viewHeight * 0.115, 108)
+    const bottomOffset = isLandscape.value
+      ? Math.max(viewHeight * 0.095, 36)
+      : Math.max(viewHeight * 0.115, 108)
     drawCornerTree(ctx, assets.tree, viewWidth, viewHeight, bottomOffset)
   }
 }
@@ -282,7 +378,7 @@ async function initializeCamera(): Promise<void> {
   errorMessage.value = null
 
   try {
-    syncCanvasSize()
+    updateViewportMetrics()
     const [loadedAssets] = await Promise.all([
       loadChristmasAssets(),
       initFaceLandmarker(),
@@ -293,11 +389,27 @@ async function initializeCamera(): Promise<void> {
     assets = loadedAssets
     isLoading.value = false
 
-    window.addEventListener('resize', syncCanvasSize)
-    window.addEventListener('orientationchange', syncCanvasSize)
+    window.addEventListener('resize', updateViewportMetrics)
+    window.addEventListener('orientationchange', updateViewportMetrics)
 
-    if (rafId === null) {
+    const videoEl = videoRef.value
+    if (videoEl) {
+      videoEl.addEventListener('resize', handleVideoResize)
+      videoEl.addEventListener('loadedmetadata', handleVideoResize)
+    }
+
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        updateViewportMetrics()
+      })
+      if (viewportRef.value) resizeObserver.observe(viewportRef.value)
+      if (stageRef.value) resizeObserver.observe(stageRef.value)
+    }
+
+    if (rafId === null && !props.paused) {
       startFrameMs = 0
+      lastFrameMs = 0
+      pausedAtMs = null
       rafId = requestAnimationFrame(renderFrame)
     }
   } catch (err) {
@@ -351,29 +463,70 @@ function handleToggleTree(): void {
 async function handleCapture(): Promise<void> {
   if (isCapturing.value || isLoading.value) return
   isCapturing.value = true
+  pauseLoop()
+
+  showFlash.value = true
+  window.setTimeout(() => {
+    showFlash.value = false
+  }, 150)
+
+  let capturedOk = false
 
   try {
+    // Yield a frame so the browser paints the flash and spinner before compositing
+    await nextTick()
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    })
+    if (isUnmounted) return
+
     const photo = await captureChristmasPhoto({
       video: videoRef.value,
       overlayCanvas: canvasRef.value,
       mirrorVideo: isMirrored.value,
     })
+    capturedOk = true
     emit('capture', photo)
   } catch (err) {
     errorMessage.value =
       err instanceof Error ? err.message : 'No se pudo capturar la fotografía.'
   } finally {
     isCapturing.value = false
+    if (!capturedOk && !props.paused && !isUnmounted) {
+      resumeLoop()
+    }
   }
 }
+
+watch(
+  () => props.paused,
+  (isPaused) => {
+    if (isPaused) {
+      pauseLoop()
+    } else {
+      resumeLoop()
+    }
+  }
+)
 
 function cleanupAll(): void {
   if (rafId !== null) {
     cancelAnimationFrame(rafId)
     rafId = null
   }
-  window.removeEventListener('resize', syncCanvasSize)
-  window.removeEventListener('orientationchange', syncCanvasSize)
+  pausedAtMs = null
+  window.removeEventListener('resize', updateViewportMetrics)
+  window.removeEventListener('orientationchange', updateViewportMetrics)
+
+  if (videoRef.value) {
+    videoRef.value.removeEventListener('resize', handleVideoResize)
+    videoRef.value.removeEventListener('loadedmetadata', handleVideoResize)
+  }
+
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
 
   if (faceLandmarker) {
     try {
@@ -409,25 +562,43 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section ref="viewportRef" class="ar-viewport select-none">
-    <!-- Live camera video (object-cover prevents aspect-ratio distortion) -->
-    <video
-      ref="videoRef"
-      playsinline
-      autoplay
-      muted
-      class="absolute inset-0 h-full w-full object-cover transition-transform duration-150"
-      :class="isMirrored ? '-scale-x-100' : ''"
-    />
+  <section
+    ref="viewportRef"
+    class="ar-viewport flex select-none items-center justify-center bg-slate-950"
+  >
+    <!-- Camera photographic stage (full-screen in portrait; natural 4:3–16:9 centered in landscape) -->
+    <div
+      ref="stageRef"
+      :style="stageStyle"
+      class="relative max-h-full max-w-full overflow-hidden bg-slate-950"
+    >
+      <!-- Live camera video (object-cover prevents aspect-ratio distortion) -->
+      <video
+        ref="videoRef"
+        playsinline
+        autoplay
+        muted
+        class="absolute inset-0 h-full w-full object-cover transition-transform duration-150"
+        :class="isMirrored ? '-scale-x-100' : ''"
+      />
 
-    <!-- Synchronized 2D Canvas overlay (never CSS-mirrored so "EL GRINCH" stays readable) -->
-    <canvas
-      ref="canvasRef"
-      class="pointer-events-none absolute inset-0 h-full w-full"
-    />
+      <!-- Synchronized 2D Canvas overlay (never CSS-mirrored so "EL GRINCH" stays readable) -->
+      <canvas
+        ref="canvasRef"
+        class="pointer-events-none absolute inset-0 h-full w-full"
+      />
 
-    <!-- Top floating controls -->
+      <!-- Brief shutter flash overlay -->
+      <div
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-0 z-[25] bg-white transition-opacity duration-150"
+        :class="showFlash ? 'opacity-75' : 'opacity-0'"
+      />
+    </div>
+
+    <!-- PORTRAIT Top floating controls (unchanged) -->
     <header
+      v-if="!isLandscape"
       class="safe-top pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 px-4"
     >
       <button
@@ -461,6 +632,31 @@ onBeforeUnmount(() => {
         <SwitchCamera class="h-5 w-5" />
       </button>
     </header>
+
+    <!-- LANDSCAPE Left-side floating header (safe-area aware, leaves frame clear) -->
+    <div
+      v-else
+      class="safe-left pointer-events-none absolute left-0 top-3 z-20 flex flex-col items-start gap-2"
+    >
+      <button
+        type="button"
+        class="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/75 bg-white/90 px-3 py-1.5 text-xs font-semibold text-slate-900 shadow-lg backdrop-blur-md transition active:scale-95"
+        @click="handleBack"
+      >
+        <ArrowLeft class="h-4 w-4 text-slate-800" />
+        <span>Inicio</span>
+      </button>
+
+      <div
+        v-if="!isLoading && !errorMessage"
+        class="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-white/75 bg-white/90 px-3 py-1.5 text-[11px] font-semibold text-slate-900 shadow-lg backdrop-blur-md"
+      >
+        <Users class="h-3.5 w-3.5 text-pine-700" />
+        <span v-if="detectedFacesCount === 0">Buscando</span>
+        <span v-else-if="detectedFacesCount === 1">1 rostro</span>
+        <span v-else>{{ detectedFacesCount }} &middot; 1 Grinch</span>
+      </div>
+    </div>
 
     <!-- Loading overlay -->
     <div
@@ -496,9 +692,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Bottom floating controls: Re-sortear | Shutter | Árbol toggle -->
+    <!-- PORTRAIT Bottom floating controls (unchanged) -->
     <footer
-      v-if="!isLoading && !errorMessage"
+      v-if="!isLandscape && !isLoading && !errorMessage"
       class="safe-bottom pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4"
     >
       <div class="mx-auto grid max-w-md grid-cols-3 items-center">
@@ -516,16 +712,23 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Circular shutter button -->
-        <div class="pointer-events-auto flex justify-center">
+        <div class="pointer-events-auto relative flex flex-col items-center justify-center">
+          <span
+            v-if="isCapturing"
+            class="pointer-events-none absolute -top-10 whitespace-nowrap rounded-full border border-white/75 bg-white/95 px-3 py-1 text-[11px] font-semibold text-slate-900 shadow-md backdrop-blur-md"
+          >
+            Preparando foto...
+          </span>
           <button
             type="button"
             :disabled="isCapturing"
             aria-label="Tomar foto navideña"
-            class="group relative flex h-[74px] w-[74px] items-center justify-center rounded-full border-[4px] border-white bg-white/30 shadow-xl backdrop-blur-sm transition active:scale-90 disabled:opacity-60"
+            class="group relative flex h-[74px] w-[74px] items-center justify-center rounded-full border-[4px] border-white bg-white/30 shadow-xl backdrop-blur-sm transition active:scale-90"
             @click="handleCapture"
           >
             <span class="flex h-[58px] w-[58px] items-center justify-center rounded-full bg-white text-slate-900 shadow-inner transition group-active:scale-95">
-              <Camera class="h-6 w-6 text-pine-800" />
+              <Loader2 v-if="isCapturing" class="h-6 w-6 animate-spin text-pine-800" />
+              <Camera v-else class="h-6 w-6 text-pine-800" />
             </span>
           </button>
         </div>
@@ -549,5 +752,72 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </footer>
+
+    <!-- LANDSCAPE Right-side vertical control rail (safe-area aware) -->
+    <aside
+      v-if="isLandscape && !isLoading && !errorMessage"
+      class="safe-right pointer-events-none absolute inset-y-0 right-0 z-20 flex flex-col items-center justify-center gap-2.5 py-3"
+    >
+      <!-- Camera flip -->
+      <button
+        type="button"
+        :disabled="isSwitchingCamera || isLoading"
+        aria-label="Cambiar cámara frontal o trasera"
+        class="pointer-events-auto inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/75 bg-white/90 text-slate-900 shadow-lg backdrop-blur-md transition active:scale-95 disabled:opacity-50"
+        @click="handleSwitchCamera"
+      >
+        <SwitchCamera class="h-5 w-5" />
+      </button>
+
+      <!-- Re-sortear -->
+      <button
+        type="button"
+        aria-label="Re-sortear gorros"
+        class="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-white/75 bg-white/90 px-3 py-2 text-[11px] font-semibold text-slate-900 shadow-lg backdrop-blur-md transition active:scale-95"
+        :class="reshufflePulse ? 'scale-105 bg-pine-50 text-pine-900' : ''"
+        @click="handleReshuffle"
+      >
+        <Shuffle class="h-3.5 w-3.5 text-crimson-600" />
+        <span>Sortear</span>
+      </button>
+
+      <!-- Circular shutter button -->
+      <div class="pointer-events-auto relative flex items-center justify-center">
+        <span
+          v-if="isCapturing"
+          class="pointer-events-none absolute right-full mr-3 whitespace-nowrap rounded-full border border-white/75 bg-white/95 px-3 py-1 text-[11px] font-semibold text-slate-900 shadow-md backdrop-blur-md"
+        >
+          Preparando foto...
+        </span>
+        <button
+          type="button"
+          :disabled="isCapturing"
+          aria-label="Tomar foto navideña"
+          class="group relative flex h-[68px] w-[68px] items-center justify-center rounded-full border-[4px] border-white bg-white/30 shadow-xl backdrop-blur-sm transition active:scale-90"
+          @click="handleCapture"
+        >
+          <span class="flex h-[52px] w-[52px] items-center justify-center rounded-full bg-white text-slate-900 shadow-inner transition group-active:scale-95">
+            <Loader2 v-if="isCapturing" class="h-6 w-6 animate-spin text-pine-800" />
+            <Camera v-else class="h-6 w-6 text-pine-800" />
+          </span>
+        </button>
+      </div>
+
+      <!-- Corner tree toggle -->
+      <button
+        type="button"
+        :aria-pressed="showTree"
+        class="pointer-events-auto inline-flex items-center gap-1 rounded-full border px-3 py-2 text-[11px] font-semibold shadow-lg backdrop-blur-md transition active:scale-95"
+        :class="
+          showTree
+            ? 'border-pine-600/40 bg-pine-700/95 text-white'
+            : 'border-white/75 bg-white/90 text-slate-700'
+        "
+        @click="handleToggleTree"
+      >
+        <TreePine class="h-3.5 w-3.5" :class="showTree ? 'text-white' : 'text-pine-700'" />
+        <span>Árbol</span>
+      </button>
+    </aside>
   </section>
 </template>
