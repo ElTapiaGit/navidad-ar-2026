@@ -38,7 +38,6 @@ const emit = defineEmits<{
         </div>
 
         <div class="space-y-2">
-          <p class="text-sm font-medium text-slate-500">Para</p>
           <h1 class="font-display text-4xl font-bold leading-tight tracking-tight text-slate-900">
             Feliz Navidad,
             <span class="block text-pine-800">{{ recipientName }}</span>
